@@ -1,0 +1,33 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+ccwdist
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# 后端目录含管理密钥（admin-config.json / admin.html）与 OSS 凭据，严禁提交
+/vd-backend
+
+# WorkBuddy 本地项目数据与工作日志，不上传
+/.workbuddy/
+
+/.vscode

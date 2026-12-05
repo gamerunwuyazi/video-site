@@ -294,10 +294,38 @@ export default {
       }
     },
     async compressVideo(file) {
-      const fileSizeMB = file.size / (1024 * 1024)
-      if (fileSizeMB < 15) {
+      // 只压缩 4K/2K：降到 1080P、码率固定 500k；1080P 及以下直接上传原文件
+      // 先用浏览器原生 Video API 读分辨率，非高分辨率无需加载 ffmpeg
+      let srcWidth = 0
+      let srcHeight = 0
+      try {
+        const videoInfo = await new Promise((resolve, reject) => {
+          const v = document.createElement('video')
+          v.preload = 'metadata'
+          v.muted = true
+          const url = URL.createObjectURL(file)
+          v.onloadedmetadata = () => {
+            URL.revokeObjectURL(url)
+            resolve({ width: v.videoWidth, height: v.videoHeight })
+          }
+          v.onerror = () => {
+            URL.revokeObjectURL(url)
+            reject(new Error('视频信息读取失败'))
+          }
+          v.src = url
+        })
+        srcWidth = videoInfo.width
+        srcHeight = videoInfo.height
+      } catch (e) {
+        console.warn('无法通过 Video API 读取尺寸，跳过压缩:', e)
         return file
       }
+
+      // 1080P 及以下不压缩，直接上传原文件
+      if (!srcHeight || srcHeight <= 1080) {
+        return file
+      }
+
       try {
         this.compressStatus = '加载 ffmpeg.wasm 引擎...'
         this.compressProgress = 5
@@ -343,136 +371,39 @@ export default {
 
         await ffmpeg.writeFile(inputName, await fetchFile(file))
 
-        // 用浏览器原生 Video API 探测分辨率（瞬时，零开销），不依赖 ffmpeg 探测
-        let srcWidth = 0
-        let srcHeight = 0
-        let duration = 0
-        try {
-          const videoInfo = await new Promise((resolve, reject) => {
-            const v = document.createElement('video')
-            v.preload = 'metadata'
-            v.muted = true
-            const url = URL.createObjectURL(file)
-            v.onloadedmetadata = () => {
-              URL.revokeObjectURL(url)
-              resolve({
-                width: v.videoWidth,
-                height: v.videoHeight,
-                duration: v.duration
-              })
-            }
-            v.onerror = () => {
-              URL.revokeObjectURL(url)
-              reject(new Error('视频信息读取失败'))
-            }
-            v.src = url
-          })
-          srcWidth = videoInfo.width
-          srcHeight = videoInfo.height
-          duration = videoInfo.duration
-        } catch (e) {
-          console.warn('无法通过 Video API 读取尺寸，将使用默认 1080P:', e)
-        }
-
         this.compressStatus = '视频压缩中...'
         this.compressProgress = 15
 
-        // 折中压缩方案：
-        // 1) preset superfast：速度与压缩率平衡点
-        // 2) ABR 模式（目标码率 + maxrate 上限 + bufsize 缓冲）
-        //    目标：输出文件大小 ≈ 源文件 55%（画质与大小平衡）
-        // 3) GOP 250 帧（30fps 下约 8s）：压缩率和 seek 速度的平衡
-        // 4) 音频 96k AAC：B 站标准，人声清晰
-        // 5) 1080P 保留原分辨率（画质优先），2K/4K 才降到 1080P
-        // 6) 多线程编码：-threads 0 自动用满所有 CPU 核心
-        const isLong = duration > 600 // 超过 10 分钟算长
-        const isHuge = fileSizeMB > 200 // 超过 200MB 算巨大
-        const isLowRes = srcHeight > 0 && srcHeight <= 720
+        // 简化方案：4K/2K 缩到 1080P，视频码率固定 500k
+        const targetHeight = 1080
+        const TARGET_BITRATE = '500k'
 
-        let targetHeight = srcHeight || 1080
-
-        if ((isLong || isHuge) && !isLowRes) {
-          // 视频过长或过大：降到 720P
-          targetHeight = 720
-        } else if (srcHeight > 1080) {
-          // 2K/4K：缩到 1080P（保留 1080P，不再激进降 720P）
-          targetHeight = 1080
-        } else if (srcHeight >= 1080) {
-          // 1080P：保留原分辨率（不再激进降到 720P，画质优先）
-          targetHeight = 1080
-        } else if (srcHeight > 0) {
-          // 720P 及以下：保留原分辨率
-          targetHeight = srcHeight
-        }
-
-        // 根据原文件大小和时长计算目标码率
-        // 目标：输出文件大小 ≈ 源文件 55%（折中方案）
-        const safeDuration = duration > 0 ? duration : 60
-        const targetOutputSizeMB = fileSizeMB * 0.55 // 折中压缩到 55%
-        const targetBitrateKbps = Math.floor((targetOutputSizeMB * 8 * 1024) / safeDuration) - 96 // 减去音频 96k
-
-        // 根据分辨率选择码率上下限（折中设置）
-        const bitrateByRes = {
-          1080: { min: 2000, max: 5000, default: 3000 },
-          720: { min: 1200, max: 2800, default: 1800 },
-          480: { min: 700, max: 1400, default: 1000 },
-          360: { min: 400, max: 900, default: 650 }
-        }
-        let profile
-        if (targetHeight >= 1080) profile = bitrateByRes[1080]
-        else if (targetHeight >= 720) profile = bitrateByRes[720]
-        else if (targetHeight >= 480) profile = bitrateByRes[480]
-        else profile = bitrateByRes[360]
-
-        // 在动态计算值和分辨率推荐值中取较合理的范围
-        let videoBitrateK
-        if (targetBitrateKbps < profile.min) {
-          // 计算出的码率太低（短片），用默认值保证质量
-          videoBitrateK = profile.default
-        } else if (targetBitrateKbps > profile.max) {
-          // 计算出的码率太高（可能是低分辨率长片），用上限
-          videoBitrateK = profile.max
-        } else {
-          videoBitrateK = targetBitrateKbps
-        }
-
-        const videoBitrate = videoBitrateK + 'k'
-        const maxBitrate = Math.floor(videoBitrateK * 1.5) + 'k' // maxrate 给 1.5 倍缓冲
-        const bufSize = (videoBitrateK * 2) + 'k'
+        // 等比例缩放，宽度取偶数（h264 要求）
+        const scaledWidth = Math.round((srcWidth * targetHeight / srcHeight) / 2) * 2
 
         const args = [
           '-i', inputName,
           '-c:v', 'libx264',
-          '-preset', 'superfast', // 速度与压缩率平衡
-          '-tune', 'fastdecode',
+          '-preset', 'veryfast',
           '-pix_fmt', 'yuv420p',
-          '-threads', '0', // 多线程：用满所有 CPU 核心
-          // ABR 模式：目标码率 + 缓冲
-          '-b:v', videoBitrate,
-          '-maxrate', maxBitrate,
-          '-bufsize', bufSize,
-          // 折中 GOP（关键帧间隔 250 帧，30fps 下约 8 秒）
-          // 压缩率与 seek 速度的甜点
+          '-threads', '0',
+          '-vf', `scale=${scaledWidth}:${targetHeight}`,
+          // 固定码率 500k（maxrate/bufsize 同值，避免波动）
+          '-b:v', TARGET_BITRATE,
+          '-minrate', TARGET_BITRATE,
+          '-maxrate', TARGET_BITRATE,
+          '-bufsize', '1000k',
           '-g', '250',
           '-keyint_min', '250',
           '-sc_threshold', '0',
-          // 音频：96k AAC（B 站标准，人声清晰）
+          // 音频保持 96k AAC
           '-c:a', 'aac',
           '-b:a', '96k',
           '-ac', '2',
-          // faststart：浏览器边下边播
           '-movflags', '+faststart',
-          // 覆盖输出
-          '-y'
+          '-y',
+          outputName
         ]
-
-        if (srcWidth > 0 && srcHeight > 0 && targetHeight !== srcHeight) {
-          // 等比例缩放，宽度取偶数（h264 要求）
-          const scaledWidth = Math.round((srcWidth * targetHeight / srcHeight) / 2) * 2
-          args.push('-vf', `scale=${scaledWidth}:${targetHeight}`)
-        }
-
-        args.push(outputName)
 
         await ffmpeg.exec(args)
 
@@ -541,7 +472,7 @@ export default {
           try {
             const response = JSON.parse(this.currentUploadXHR.responseText)
             if (response.code === 200) {
-              showToast('视频上传成功')
+              showToast(response.msg || '视频上传成功')
               this.$router.push('/')
             } else if (response.code === 401 || response.code === 403) {
               showToast('登录已过期，请重新登录', true)
