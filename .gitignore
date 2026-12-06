@@ -24,8 +24,16 @@ ccwdist
 *.sln
 *.sw?
 
-# 后端目录含管理密钥（admin-config.json / admin.html）与 OSS 凭据，严禁提交
-/vd-backend
+# ===== 后端敏感配置与运行时数据（不提交）=====
+# 真实密钥配置与旧版密钥文件
+/vd-backend/.env.local
+/vd-backend/admin-config.json
+# 本地管理面板（内置密钥，不开源）
+/vd-backend/admin.html
+# 依赖与运行时生成的文件
+/vd-backend/node_modules/
+/vd-backend/review-pending/
+/vd-backend/uploads/
 
 # WorkBuddy 本地项目数据与工作日志，不上传
 /.workbuddy/
