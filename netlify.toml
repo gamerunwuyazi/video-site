@@ -6,6 +6,7 @@
   # 构建时使用的环境变量
   [build.environment]
     VITE_RESOURCE_DOMAIN="https://vd-bc.wu.lkh358.com"
+    VITE_UPLOAD_DOMAIN="https://wyz-vdup.lmkg.lkh358.com"
 
 # 支持 HTML5 History 路由（SPA）
 [[redirects]]

@@ -16,7 +16,7 @@
           </div>
           <div class="auth-link">
             没有账号？
-            <router-link to="/register">去注册</router-link>
+            <router-link :to="{ path: '/register', query: $route.query.redirect ? { redirect: $route.query.redirect } : {} }">去注册</router-link>
           </div>
         </div>
       </div>
@@ -70,7 +70,10 @@ export default {
             localStorage.setItem('userId', data.data.user.id)
           }
           showToast('登录成功')
-          this.$router.push('/')
+          // 若是从点赞/收藏等操作拦截过来的，登录后回到原页面
+          const redirect = this.$route.query.redirect
+          const safeRedirect = typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//') ? redirect : '/'
+          this.$router.push(safeRedirect)
         } else {
           showToast(data.msg || '登录失败', true)
         }

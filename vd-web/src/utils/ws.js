@@ -15,7 +15,10 @@ function buildWsUrl(token) {
 let socket = null
 let currentToken = null
 let reconnectTimer = null
-let reconnectDelay = 3000
+const INITIAL_DELAY = 3000
+const MAX_DELAY = 60000
+let reconnectDelay = INITIAL_DELAY
+let failedAttempts = 0
 const listeners = new Set()
 
 function notify(message) {
@@ -26,10 +29,15 @@ function notify(message) {
 
 function scheduleReconnect() {
   if (reconnectTimer) return
+  // 指数退避：3s → 6s → 12s → ... → 60s 封顶，避免 WS 连不上时握手请求打满额度
+  const delay = reconnectDelay
+  reconnectDelay = Math.min(MAX_DELAY, reconnectDelay * 2)
+  failedAttempts++
+  console.warn(`WS 连接失败，${delay / 1000}s 后重试（第 ${failedAttempts} 次）`)
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null
     if (currentToken) connect(currentToken)
-  }, reconnectDelay)
+  }, delay)
 }
 
 function connect(token) {
@@ -46,7 +54,9 @@ function connect(token) {
   }
 
   socket.onopen = () => {
-    reconnectDelay = 3000
+    // 连接成功，重置退避计数
+    reconnectDelay = INITIAL_DELAY
+    failedAttempts = 0
     notify({ type: '__CONNECTED__' })
   }
 

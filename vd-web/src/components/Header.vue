@@ -4,6 +4,11 @@
     <div style="display: flex; gap: 1rem;">
       <button
         v-if="currentUser"
+        class="upload-btn"
+        @click="navigateToProfile"
+      >我的主页</button>
+      <button
+        v-if="currentUser"
         class="upload-btn msg-btn"
         @click="navigateToMessages"
       >
@@ -41,21 +46,14 @@ export default {
     return {
       currentUser: null,
       unreadCount: 0,
-      pollTimer: null,
-      unsubscribeWs: null,
-      wsConnected: false
+      unsubscribeWs: null
     }
   },
   mounted() {
     this.unsubscribeWs = ws.subscribe(this.onWsMessage)
     this.checkLoginStatus()
-    // WS 不可用时的低频兜底；WS 连上后会清掉
-    this.pollTimer = setInterval(() => {
-      if (!this.wsConnected) this.fetchUnreadCount()
-    }, 60000)
   },
   beforeUnmount() {
-    if (this.pollTimer) clearInterval(this.pollTimer)
     if (this.unsubscribeWs) this.unsubscribeWs()
   },
   methods: {
@@ -71,8 +69,7 @@ export default {
         
         if (data.code === 200 && data.data) {
           this.currentUser = data.data
-          this.fetchUnreadCount()
-          // 登录后建立 WS 连接，实时接收站内消息
+          // 登录后建立 WS 连接；未读数由后端在连上时主动推送，无需轮询
           ws.connect(token)
         } else {
           this.currentUser = null
@@ -86,43 +83,25 @@ export default {
     },
     onWsMessage(message) {
       if (!message || !message.type) return
-      if (message.type === '__CONNECTED__') {
-        this.wsConnected = true
-        // WS 已连通，停止兜底轮询并立即校准未读数
-        if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null }
-        this.fetchUnreadCount()
-        return
-      }
-      if (message.type === '__DISCONNECTED__') {
-        this.wsConnected = false
-        // 断线恢复低频兜底轮询
-        if (!this.pollTimer) this.pollTimer = setInterval(() => this.fetchUnreadCount(), 60000)
+      if (message.type === 'UNREAD_COUNT') {
+        // 未读数完全由后端 WS 推送（连上、新消息、标记已读时各推一次），前端零请求
+        this.unreadCount = message.data?.unread_count || 0
         return
       }
       if (message.type === 'NEW_MESSAGE') {
-        // 重新拉取未读数，避免重复推送造成计数偏差
-        this.fetchUnreadCount()
         const title = message.data?.title || '您有一条新站内消息'
         showToast(title)
         // 若正在消息页，让其刷新列表
         window.dispatchEvent(new CustomEvent('inbox-new-message', { detail: message.data }))
       }
     },
-    async fetchUnreadCount() {
-      const token = localStorage.getItem('authToken')
-      if (!token) return
-      try {
-        const response = await fetch(api('/messages/unread-count'), {
-          headers: { Authorization: `Bearer ${token}` }
-        })
-        const data = await response.json()
-        if (data.code === 200) this.unreadCount = data.unread_count || 0
-      } catch (error) {
-        // 轮询失败不打扰用户
-      }
-    },
     navigateToMessages() {
       this.$router.push('/messages')
+    },
+    navigateToProfile() {
+      if (this.currentUser && this.currentUser.id) {
+        this.$router.push(`/profile/${this.currentUser.id}`)
+      }
     },
     navigateToLogin() {
       this.$router.push('/login')

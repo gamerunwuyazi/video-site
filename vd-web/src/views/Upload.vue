@@ -30,6 +30,14 @@
               <div id="videoFileInfo" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: 100%; max-width: 100%; display: inline-block; box-sizing: border-box; padding: 5px 0; border: 1px solid transparent;">{{ videoFileName || '未选择文件' }}</div>
             </div>
           </div>
+          <div style="margin-bottom: 1rem; display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
+            <label for="crfSelect" style="color: #666; font-size: 0.9rem;">压缩质量 (CRF，数值越小体积越大、上传越慢)：</label>
+            <select id="crfSelect" v-model="crfValue" style="padding: 0.5rem; border: 1px solid #ddd; border-radius: 4px;">
+              <option value="23">23 · 推荐 (默认)</option>
+              <option value="25">25 · 高压缩</option>
+              <option value="28">28 · 极致压缩</option>
+            </select>
+          </div>
           <div style="margin-bottom: 1rem; display: none;" id="compressProgressContainer" v-show="showCompressProgress">
             <div style="width: 100%; height: 6px; background-color: #eee; border-radius: 3px; overflow: hidden;">
               <div id="compressProgressBar" style="height: 100%; background-color: #4caf50; transition: width 0.3s ease;" :style="{ width: compressProgress + '%' }"></div>
@@ -57,116 +65,8 @@
 <script>
 import Header from '../components/Header.vue'
 import { showToast } from '../composables/useToast'
-import { api } from '../utils/api'
-
-// CDN 全部走 jsDelivr（国内访问稳定）
-const FFMPEG_MODULE = 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/+esm'
-const UTIL_MODULE = 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/+esm'
-const CORE_RAW = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm'
-
-// 自包含的 worker 脚本（内联了 const.js、errors.js 的依赖，避免 blob 内部相对路径解析失败）
-const workerSource = `
-const CORE_VERSION = "0.12.6";
-const CORE_URL = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@" + CORE_VERSION + "/dist/umd/ffmpeg-core.js";
-var FFMessageType;
-(function (FFMessageType) {
-  FFMessageType.LOAD = "LOAD";
-  FFMessageType.EXEC = "EXEC";
-  FFMessageType.WRITE_FILE = "WRITE_FILE";
-  FFMessageType.READ_FILE = "READ_FILE";
-  FFMessageType.DELETE_FILE = "DELETE_FILE";
-  FFMessageType.RENAME = "RENAME";
-  FFMessageType.CREATE_DIR = "CREATE_DIR";
-  FFMessageType.LIST_DIR = "LIST_DIR";
-  FFMessageType.DELETE_DIR = "DELETE_DIR";
-  FFMessageType.ERROR = "ERROR";
-  FFMessageType.DOWNLOAD = "DOWNLOAD";
-  FFMessageType.PROGRESS = "PROGRESS";
-  FFMessageType.LOG = "LOG";
-  FFMessageType.MOUNT = "MOUNT";
-  FFMessageType.UNMOUNT = "UNMOUNT";
-})(FFMessageType || (FFMessageType = {}));
-const ERROR_UNKNOWN_MESSAGE_TYPE = new Error("unknown message type");
-const ERROR_NOT_LOADED = new Error("ffmpeg is not loaded");
-const ERROR_TERMINATED = new Error("called FFmpeg.terminate()");
-const ERROR_IMPORT_FAILURE = new Error("failed to import ffmpeg-core.js");
-let ffmpeg;
-const load = async ({ coreURL: _coreURL, wasmURL: _wasmURL, workerURL: _workerURL }) => {
-  const first = !ffmpeg;
-  try {
-    if (!_coreURL) _coreURL = CORE_URL;
-    importScripts(_coreURL);
-  } catch {
-    if (!_coreURL) _coreURL = CORE_URL.replace('/umd/', '/esm/');
-    self.createFFmpegCore = (await import(_coreURL)).default;
-    if (!self.createFFmpegCore) throw ERROR_IMPORT_FAILURE;
-  }
-  const coreURL = _coreURL;
-  const wasmURL = _wasmURL ? _wasmURL : _coreURL.replace(/\\.js$/g, ".wasm");
-  const workerURL = _workerURL ? _workerURL : _coreURL.replace(/\\.js$/g, ".worker.js");
-  ffmpeg = await self.createFFmpegCore({
-    mainScriptUrlOrBlob: coreURL + "#" + btoa(JSON.stringify({ wasmURL, workerURL })),
-  });
-  ffmpeg.setLogger((data) => self.postMessage({ type: FFMessageType.LOG, data }));
-  ffmpeg.setProgress((data) => self.postMessage({ type: FFMessageType.PROGRESS, data }));
-  return first;
-};
-const exec = ({ args, timeout = -1 }) => {
-  ffmpeg.setTimeout(timeout);
-  ffmpeg.exec(...args);
-  const ret = ffmpeg.ret;
-  ffmpeg.reset();
-  return ret;
-};
-const writeFile = ({ path, data }) => { ffmpeg.FS.writeFile(path, data); return true; };
-const readFile = ({ path, encoding }) => ffmpeg.FS.readFile(path, { encoding });
-const deleteFile = ({ path }) => { ffmpeg.FS.unlink(path); return true; };
-const rename = ({ oldPath, newPath }) => { ffmpeg.FS.rename(oldPath, newPath); return true; };
-const createDir = ({ path }) => { ffmpeg.FS.mkdir(path); return true; };
-const listDir = ({ path }) => {
-  const names = ffmpeg.FS.readdir(path);
-  const nodes = [];
-  for (const name of names) {
-    const stat = ffmpeg.FS.stat(path + "/" + name);
-    nodes.push({ name, isDir: ffmpeg.FS.isDir(stat.mode) });
-  }
-  return nodes;
-};
-const deleteDir = ({ path }) => { ffmpeg.FS.rmdir(path); return true; };
-const mount = ({ fsType, options, mountPoint }) => {
-  const fs = ffmpeg.FS.filesystems[fsType];
-  if (!fs) return false;
-  ffmpeg.FS.mount(fs, options, mountPoint);
-  return true;
-};
-const unmount = ({ mountPoint }) => { ffmpeg.FS.unmount(mountPoint); return true; };
-self.onmessage = async ({ data: { id, type, data: _data } }) => {
-  const trans = [];
-  let data;
-  try {
-    if (type !== FFMessageType.LOAD && !ffmpeg) throw ERROR_NOT_LOADED;
-    switch (type) {
-      case FFMessageType.LOAD: data = await load(_data); break;
-      case FFMessageType.EXEC: data = exec(_data); break;
-      case FFMessageType.WRITE_FILE: data = writeFile(_data); break;
-      case FFMessageType.READ_FILE: data = readFile(_data); break;
-      case FFMessageType.DELETE_FILE: data = deleteFile(_data); break;
-      case FFMessageType.RENAME: data = rename(_data); break;
-      case FFMessageType.CREATE_DIR: data = createDir(_data); break;
-      case FFMessageType.LIST_DIR: data = listDir(_data); break;
-      case FFMessageType.DELETE_DIR: data = deleteDir(_data); break;
-      case FFMessageType.MOUNT: data = mount(_data); break;
-      case FFMessageType.UNMOUNT: data = unmount(_data); break;
-      default: throw ERROR_UNKNOWN_MESSAGE_TYPE;
-    }
-  } catch (e) {
-    self.postMessage({ id, type: FFMessageType.ERROR, data: e.toString() });
-    return;
-  }
-  if (data instanceof Uint8Array) trans.push(data.buffer);
-  self.postMessage({ id, type, data }, trans);
-};
-`
+import { api, uploadApi } from '../utils/api'
+import { compressVideoWithWebCodecs } from '../utils/videoCompress'
 
 export default {
   name: 'Upload',
@@ -189,6 +89,7 @@ export default {
       progress: 0,
       compressProgress: 0,
       compressStatus: '准备中...',
+      crfValue: '23',
       isSubmitting: false,
       currentUploadXHR: null
     }
@@ -294,134 +195,43 @@ export default {
       }
     },
     async compressVideo(file) {
-      // 只压缩 4K/2K：降到 1080P、码率固定 500k；1080P 及以下直接上传原文件
-      // 先用浏览器原生 Video API 读分辨率，非高分辨率无需加载 ffmpeg
-      let srcWidth = 0
-      let srcHeight = 0
-      try {
-        const videoInfo = await new Promise((resolve, reject) => {
-          const v = document.createElement('video')
-          v.preload = 'metadata'
-          v.muted = true
-          const url = URL.createObjectURL(file)
-          v.onloadedmetadata = () => {
-            URL.revokeObjectURL(url)
-            resolve({ width: v.videoWidth, height: v.videoHeight })
-          }
-          v.onerror = () => {
-            URL.revokeObjectURL(url)
-            reject(new Error('视频信息读取失败'))
-          }
-          v.src = url
-        })
-        srcWidth = videoInfo.width
-        srcHeight = videoInfo.height
-      } catch (e) {
-        console.warn('无法通过 Video API 读取尺寸，跳过压缩:', e)
-        return file
-      }
-
-      // 1080P 及以下不压缩，直接上传原文件
-      if (!srcHeight || srcHeight <= 1080) {
-        return file
-      }
+      // WebCodecs 原生编码（经 Mediabunny 编排），比 ffmpeg.wasm 快很多。
+      // 先读源平均码率，按 CRF 模拟出压缩后的码率与大小，再据此压缩。
+      const crf = this.crfValue || '23'
+      this.compressStatus = `正在分析视频码率（CRF ${crf}）...`
+      this.compressProgress = 5
 
       try {
-        this.compressStatus = '加载 ffmpeg.wasm 引擎...'
-        this.compressProgress = 5
-
-        const FFmpegModule = await import(/* @vite-ignore */ FFMPEG_MODULE)
-        const UtilModule = await import(/* @vite-ignore */ UTIL_MODULE)
-        const { FFmpeg } = FFmpegModule
-        const { fetchFile, toBlobURL } = UtilModule
-
-        const ffmpeg = new FFmpeg()
-
-        ffmpeg.on('progress', ({ progress: p }) => {
-          const percent = Math.round(p * 80) + 15
-          this.compressProgress = Math.min(percent, 95)
-          this.compressStatus = `视频压缩中: ${Math.round(p * 100)}%`
+        const result = await compressVideoWithWebCodecs(file, {
+          crf,
+          onEstimate: (est) => {
+            const srcMbps = (est.srcBitrate / 1e6).toFixed(1)
+            const tgtMbps = (est.targetBitrate / 1e6).toFixed(1)
+            const estMB = (est.estimateBytes / 1048576).toFixed(1)
+            this.compressStatus = `源 ${srcMbps}Mbps → CRF ${crf} 预计 ${tgtMbps}Mbps / ${estMB}MB，压缩中...`
+          },
+          onProgress: (p) => {
+            // 0-1 映射到 10-95
+            this.compressProgress = Math.min(95, Math.round(10 + p * 85))
+            this.compressStatus = `视频压缩中: ${Math.round(p * 100)}%`
+          }
         })
 
-        // 收集日志用于探测原视频信息
-        const logLines = []
-        ffmpeg.on('log', ({ message }) => logLines.push(message))
-
-        this.compressStatus = '加载 ffmpeg 核心...'
-        this.compressProgress = 10
-
-        const workerBlob = new Blob([workerSource], { type: 'text/javascript' })
-        const workerBlobUrl = URL.createObjectURL(workerBlob)
-        const [coreBlobUrl, wasmBlobUrl] = await Promise.all([
-          toBlobURL(`${CORE_RAW}/ffmpeg-core.js`, 'text/javascript'),
-          toBlobURL(`${CORE_RAW}/ffmpeg-core.wasm`, 'application/wasm')
-        ])
-
-        await ffmpeg.load({
-          classWorkerURL: workerBlobUrl,
-          coreURL: coreBlobUrl,
-          wasmURL: wasmBlobUrl
-        })
-
-        this.compressStatus = '分析视频信息...'
-        this.compressProgress = 12
-
-        const inputName = 'input' + this.getExtension(file.name)
-        const outputName = 'output.mp4'
-
-        await ffmpeg.writeFile(inputName, await fetchFile(file))
-
-        this.compressStatus = '视频压缩中...'
-        this.compressProgress = 15
-
-        // 简化方案：4K/2K 缩到 1080P，视频码率固定 500k
-        const targetHeight = 1080
-        const TARGET_BITRATE = '500k'
-
-        // 等比例缩放，宽度取偶数（h264 要求）
-        const scaledWidth = Math.round((srcWidth * targetHeight / srcHeight) / 2) * 2
-
-        const args = [
-          '-i', inputName,
-          '-c:v', 'libx264',
-          '-preset', 'veryfast',
-          '-pix_fmt', 'yuv420p',
-          '-threads', '0',
-          '-vf', `scale=${scaledWidth}:${targetHeight}`,
-          // 固定码率 500k（maxrate/bufsize 同值，避免波动）
-          '-b:v', TARGET_BITRATE,
-          '-minrate', TARGET_BITRATE,
-          '-maxrate', TARGET_BITRATE,
-          '-bufsize', '1000k',
-          '-g', '250',
-          '-keyint_min', '250',
-          '-sc_threshold', '0',
-          // 音频保持 96k AAC
-          '-c:a', 'aac',
-          '-b:a', '96k',
-          '-ac', '2',
-          '-movflags', '+faststart',
-          '-y',
-          outputName
-        ]
-
-        await ffmpeg.exec(args)
-
-        this.compressStatus = '读取压缩结果...'
-        this.compressProgress = 97
-
-        const data = await ffmpeg.readFile(outputName)
-        const compressedBlob = new Blob([data.buffer], { type: file.type || 'video/mp4' })
-        const compressedFile = new File([compressedBlob], file.name, { type: file.type || 'video/mp4' })
+        const compressedFile = new File([result.blob], file.name, { type: 'video/mp4' })
 
         this.compressProgress = 100
-        this.compressStatus = '视频压缩完成'
+        const originalMB = (file.size / 1048576).toFixed(1)
+        const compressedMB = (compressedFile.size / 1048576).toFixed(1)
+        const tgtMbps = (result.estimate.targetBitrate / 1e6).toFixed(1)
+        const estMB = (result.estimate.estimateBytes / 1048576).toFixed(1)
+        this.compressStatus = `压缩完成 ${originalMB}MB → ${compressedMB}MB（预估 ${estMB}MB）`
+        showToast(`视频压缩完成：${originalMB}MB → ${compressedMB}MB（目标 ${tgtMbps}Mbps）`)
 
         return compressedFile
       } catch (err) {
-        console.error('视频压缩失败，使用原文件:', err)
-        showToast('视频压缩失败，将上传原始文件', true)
-        return file
+        console.error('WebCodecs 压缩失败:', err)
+        // 压缩失败不回退上传原文件，避免把超大文件传上去
+        throw new Error('视频压缩失败，请重试或更换浏览器（需支持 WebCodecs）')
       }
     },
     async submitForm() {
@@ -496,7 +306,8 @@ export default {
           this.showProgress = false
         })
         
-        this.currentUploadXHR.open('POST', api('/videos'))
+        // 上传走无 CDN 域名，避免大文件上传中途被 CDN 掐断
+        this.currentUploadXHR.open('POST', uploadApi('/videos'))
         if (token) {
           this.currentUploadXHR.setRequestHeader('Authorization', `Bearer ${token}`)
         }

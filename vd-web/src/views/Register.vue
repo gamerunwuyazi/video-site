@@ -39,7 +39,7 @@
           </div>
           <div class="auth-link">
             已有账号？
-            <router-link to="/login">去登录</router-link>
+            <router-link :to="{ path: '/login', query: $route.query.redirect ? { redirect: $route.query.redirect } : {} }">去登录</router-link>
           </div>
         </div>
       </div>
@@ -101,7 +101,7 @@ export default {
 
         if (data.code === 200) {
           showToast('注册成功，请登录')
-          this.$router.push('/login')
+          this.$router.push({ path: '/login', query: this.$route.query.redirect ? { redirect: this.$route.query.redirect } : {} })
         } else {
           showToast(data.msg || '注册失败', true)
         }

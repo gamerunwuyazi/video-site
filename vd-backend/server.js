@@ -860,6 +860,27 @@ async function startServer() {
     
     // 创建HTTP服务器
     const server = http.createServer(app);
+
+    // ============================================================
+    // 上传超时修复：Node 18+ 默认 requestTimeout=300s（5分钟），
+    // 大视频上传超过 5 分钟没收完请求体，Node 会直接回 408 且响应体为空。
+    // 这里放宽到可配置值（默认 30 分钟），彻底绕开这个内置超时。
+    // ============================================================
+    const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 30 * 60 * 1000);
+    server.requestTimeout = REQUEST_TIMEOUT_MS;
+    // headersTimeout 必须 >= requestTimeout，否则 Node 会自动把它拉到与 requestTimeout 相同
+    server.headersTimeout = Math.max(server.headersTimeout, REQUEST_TIMEOUT_MS);
+    // keepAliveTimeout 必须小于 headersTimeout，避免 Node 启动时自动调整告警
+    server.keepAliveTimeout = Math.min(server.keepAliveTimeout, server.headersTimeout - 1000);
+    console.log(`[配置] HTTP requestTimeout=${REQUEST_TIMEOUT_MS / 1000}s（上传请求体最长接收时间）`);
+
+    // 记录连接层错误，便于以后排查超时/中断类问题
+    server.on('clientError', (err, socket) => {
+      if (socket.writable) {
+        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      }
+      console.error('HTTP clientError:', err.message);
+    });
     
     // 创建WebSocket服务器
     wss = new WebSocket.Server({ server });
