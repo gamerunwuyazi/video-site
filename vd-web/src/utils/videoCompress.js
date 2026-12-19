@@ -1,15 +1,14 @@
 /**
- * 基于浏览器原生 WebCodecs 的视频压缩（经 Mediabunny 编排）。
- * Mediabunny 采用动态导入，仅在用户真正压缩视频时才加载，不拖慢首屏。
+ * 浏览器原生视频压缩，两条引擎路径共用一套 CRF→码率规划：
+ *   1. WebCodecs（经 Mediabunny 编排）：硬件编码，快，主路径。
+ *   2. MediaRecorder（captureStream 实时录制）：WebCodecs 不可用或失败时自动降级。
  *
- * 策略：先读取源视频平均码率，按用户 CRF 模拟计算压缩后的码率与大小，
- * 再以该码率为目标压缩；实际输出与模拟值偏差过大时自动微调码率重压一次。
- * 不再使用固定大小的硬上限。
+ * 规划逻辑：先读源视频平均码率，按用户 CRF 模拟计算压缩后的码率与大小，
+ * 再以该码率为目标压缩。不使用固定大小硬上限。
+ * Mediabunny 采用动态导入，仅在压缩时才加载，不拖慢首屏。
  */
 
-// 音频统一转 AAC 96kbps（体积可控、兼容性好）
 const AUDIO_BITRATE = 96000
-// 容器（moov 索引等）固定开销预留 1MB
 const CONTAINER_RESERVE = 1024 * 1024
 
 // CRF 模型锚点：CRF 23 时压缩后码率约为源平均码率的 50%；
@@ -21,7 +20,7 @@ const BASE_RATIO = 0.5
 const MIN_BITRATE = 200_000
 const MAX_BITRATE = 12_000_000
 
-// 实际输出与模拟值偏差超过该比例时，按模拟值反推调整码率重压一次
+// WebCodecs：实际输出与模拟值偏差超过该比例时，按模拟值反推调整码率重压一次
 const ESTIMATE_TOLERANCE = 0.2
 const MAX_ATTEMPTS = 2
 
@@ -36,9 +35,58 @@ function clampBitrate(v) {
   return Math.max(MIN_BITRATE, Math.min(MAX_BITRATE, Math.round(v)))
 }
 
-/**
- * 用指定视频码率执行一次转码。
- */
+// ============================================================
+// 探测 & 规划（两条引擎路径共用）
+// ============================================================
+
+async function probeSource(MB, file) {
+  const srcBlob = new Blob([file], { type: file.type || 'video/mp4' })
+  const probe = new MB.Input({ source: new MB.BlobSource(srcBlob), formats: MB.ALL_FORMATS })
+  const duration = await probe.computeDuration()
+  const videoTrack = await probe.getPrimaryVideoTrack()
+  if (!videoTrack) throw new Error('文件中未找到视频轨道')
+
+  const srcWidth = await videoTrack.getDisplayWidth()
+  const srcHeight = await videoTrack.getDisplayHeight()
+  if (!srcWidth || !srcHeight) throw new Error('无法读取视频分辨率')
+
+  let srcBitrate = await videoTrack.getAverageBitrate()
+  if (!srcBitrate || srcBitrate <= 0 || !Number.isFinite(srcBitrate)) {
+    srcBitrate = Math.max(MIN_BITRATE, Math.round((file.size * 8) / Math.max(duration, 0.1) * 0.9))
+  }
+  return { srcBlob, duration, srcWidth, srcHeight, srcBitrate }
+}
+
+function buildPlan(probe, crf) {
+  const { duration, srcWidth, srcHeight, srcBitrate } = probe
+  const needScale = srcHeight > 1080
+  const targetHeight = needScale ? 1080 : srcHeight
+  const targetWidth = needScale
+    ? Math.max(2, Math.round((srcWidth * 1080 / srcHeight) / 2) * 2)
+    : srcWidth
+  const pixelRatio = (targetWidth * targetHeight) / (srcWidth * srcHeight)
+
+  const ratio = crfToBitrateRatio(crf)
+  const targetBitrate = clampBitrate(srcBitrate * ratio * pixelRatio)
+  const audioBytes = (AUDIO_BITRATE * duration) / 8
+  const estimateBytes = (targetBitrate * duration) / 8 + audioBytes + CONTAINER_RESERVE
+
+  const estimate = {
+    srcBitrate,
+    targetBitrate,
+    estimateBytes,
+    ratio,
+    duration,
+    width: targetWidth,
+    height: targetHeight
+  }
+  return { targetWidth, targetHeight, targetBitrate, estimate }
+}
+
+// ============================================================
+// 引擎一：WebCodecs（Mediabunny）
+// ============================================================
+
 async function encodeWithBitrate(MB, srcBlob, width, height, videoBitrate, onProgress) {
   const input = new MB.Input({ source: new MB.BlobSource(srcBlob), formats: MB.ALL_FORMATS })
   const output = new MB.Output({
@@ -83,85 +131,22 @@ async function encodeWithBitrate(MB, srcBlob, width, height, videoBitrate, onPro
   return buffer
 }
 
-/**
- * 压缩视频。
- *
- * @param {File} file 原始视频文件
- * @param {object} options
- * @param {number|string} options.crf CRF 值（质量偏好）
- * @param {(est:object)=>void} [options.onEstimate] 模拟计算完成时的回调
- * @param {(progress:number)=>void} [options.onProgress] 进度回调 0-1
- * @returns {Promise<{blob:Blob, width:number, height:number, bytes:number, estimate:object}>}
- */
-export async function compressVideoWithWebCodecs(file, { crf = 23, onEstimate, onProgress } = {}) {
-  if (typeof window === 'undefined' || typeof window.VideoEncoder === 'undefined') {
-    throw new Error('当前浏览器不支持 WebCodecs，请使用最新版 Chrome / Edge')
-  }
-
-  const MB = await import('mediabunny')
-  const canAvc = await MB.canEncodeVideo('avc')
-  if (!canAvc) {
-    throw new Error('当前浏览器不支持 H.264 硬件编码，请使用最新版 Chrome / Edge')
-  }
-
-  const srcBlob = new Blob([file], { type: file.type || 'video/mp4' })
-
-  // ---- 1. 探测源信息及平均码率 ----
-  const probe = new MB.Input({ source: new MB.BlobSource(srcBlob), formats: MB.ALL_FORMATS })
-  const duration = await probe.computeDuration()
-  const videoTrack = await probe.getPrimaryVideoTrack()
-  if (!videoTrack) throw new Error('文件中未找到视频轨道')
-
-  const srcWidth = await videoTrack.getDisplayWidth()
-  const srcHeight = await videoTrack.getDisplayHeight()
-  if (!srcWidth || !srcHeight) throw new Error('无法读取视频分辨率')
-
-  // 源视频平均码率（bps）。读不到时用文件大小按时长兜底推算。
-  let srcBitrate = await videoTrack.getAverageBitrate()
-  if (!srcBitrate || srcBitrate <= 0 || !Number.isFinite(srcBitrate)) {
-    srcBitrate = Math.max(MIN_BITRATE, Math.round((file.size * 8) / Math.max(duration, 0.1) * 0.9))
-  }
-
-  // 仅高于 1080P 才等比缩小；宽度取偶数（H.264 yuv420p 要求）
-  const needScale = srcHeight > 1080
-  const targetHeight = needScale ? 1080 : srcHeight
-  const targetWidth = needScale
-    ? Math.max(2, Math.round((srcWidth * 1080 / srcHeight) / 2) * 2)
-    : srcWidth
-  // 缩放后像素变少，按像素比例降低目标码率，避免 4K→1080P 仍用高码率
-  const pixelRatio = (targetWidth * targetHeight) / (srcWidth * srcHeight)
-
-  // ---- 2. 模拟计算压缩后的码率与大小 ----
-  const ratio = crfToBitrateRatio(crf)
-  let targetBitrate = clampBitrate(srcBitrate * ratio * pixelRatio)
-  const audioBytes = (AUDIO_BITRATE * duration) / 8
-  const estimateBytes = (targetBitrate * duration) / 8 + audioBytes + CONTAINER_RESERVE
-
-  const estimate = {
-    srcBitrate,
-    targetBitrate,
-    estimateBytes,
-    ratio,
-    duration,
-    width: targetWidth,
-    height: targetHeight
-  }
-  if (typeof onEstimate === 'function') onEstimate(estimate)
-
-  // ---- 3. 按模拟码率压缩；偏差过大时按模拟值微调一次 ----
+async function runWebCodecs(MB, plan, srcBlob, onProgress) {
+  let targetBitrate = plan.targetBitrate
+  const estimate = { ...plan.estimate } // 副本，避免失败降级时污染原始规划
   let buffer = null
+
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     const scaledProgress = typeof onProgress === 'function'
       ? (p) => onProgress(Math.max(0, Math.min(1, p)) / MAX_ATTEMPTS + attempt / MAX_ATTEMPTS)
       : undefined
 
-    buffer = await encodeWithBitrate(MB, srcBlob, targetWidth, targetHeight, targetBitrate, scaledProgress)
+    buffer = await encodeWithBitrate(MB, srcBlob, plan.targetWidth, plan.targetHeight, targetBitrate, scaledProgress)
 
-    if (attempt === 0 && duration > 0) {
-      const deviation = (buffer.byteLength - estimateBytes) / Math.max(estimateBytes, 1)
+    if (attempt === 0 && estimate.duration > 0) {
+      const deviation = (buffer.byteLength - estimate.estimateBytes) / Math.max(estimate.estimateBytes, 1)
       if (Math.abs(deviation) > ESTIMATE_TOLERANCE) {
-        // 实际偏大 -> 降码率；实际偏小 -> 升码率，使其贴近模拟值
-        const adjust = Math.max(0.5, Math.min(1.6, estimateBytes / Math.max(buffer.byteLength, 1)))
+        const adjust = Math.max(0.5, Math.min(1.6, estimate.estimateBytes / Math.max(buffer.byteLength, 1)))
         targetBitrate = clampBitrate(targetBitrate * adjust)
         continue
       }
@@ -171,12 +156,202 @@ export async function compressVideoWithWebCodecs(file, { crf = 23, onEstimate, o
 
   estimate.targetBitrate = targetBitrate
   estimate.actualBytes = buffer.byteLength
-
   return {
     blob: new Blob([buffer], { type: 'video/mp4' }),
-    width: targetWidth,
-    height: targetHeight,
+    type: 'video/mp4',
+    extension: 'mp4',
+    engine: 'webcodecs',
+    width: plan.targetWidth,
+    height: plan.targetHeight,
     bytes: buffer.byteLength,
     estimate
   }
+}
+
+// ============================================================
+// 引擎二：MediaRecorder（实时录制降级）
+// ============================================================
+
+/** 选一个浏览器实际支持的录制格式，优先 mp4（后端/播放器兼容性最好） */
+function pickRecorderMimeType() {
+  if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) return ''
+  const candidates = [
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4;codecs=avc1,mp4a',
+    'video/mp4',
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8,opus',
+    'video/webm'
+  ]
+  for (const t of candidates) {
+    try { if (MediaRecorder.isTypeSupported(t)) return t } catch (e) { /* 忽略 */ }
+  }
+  return ''
+}
+
+function extensionFromMime(mime) {
+  return mime.indexOf('mp4') !== -1 ? 'mp4' : 'webm'
+}
+
+/** 从 video 取音频轨（用于 canvas 缩放时合并音频） */
+function getAudioTrack(video) {
+  const cap = video.captureStream || video.mozCaptureStream
+  if (!cap) return null
+  try {
+    const tracks = cap.call(video).getAudioTracks()
+    return tracks.length ? tracks[0] : null
+  } catch (e) {
+    return null
+  }
+}
+
+async function runMediaRecorder(plan, srcBlob, onProgress) {
+  const mimeType = pickRecorderMimeType()
+  if (!mimeType) throw new Error('当前浏览器 MediaRecorder 无可用编码格式')
+
+  const url = URL.createObjectURL(srcBlob)
+  const video = document.createElement('video')
+  video.src = url
+  video.muted = true // 静音规避自动播放限制；captureStream 的音轨数据不受影响
+  video.playsInline = true
+  video.preload = 'auto'
+
+  let recorder = null
+  let rafId = 0
+  try {
+    await new Promise((resolve, reject) => {
+      video.addEventListener('loadeddata', resolve, { once: true })
+      video.addEventListener('error', () => reject(new Error('视频加载失败')), { once: true })
+      video.load()
+    })
+
+    // 需要降分辨率时，经 canvas 重绘再捕获；否则直接捕获 video 流
+    const needScale = plan.targetWidth !== video.videoWidth || plan.targetHeight !== video.videoHeight
+    let stream
+    let ctx = null
+    if (needScale) {
+      const canvas = document.createElement('canvas')
+      canvas.width = plan.targetWidth
+      canvas.height = plan.targetHeight
+      ctx = canvas.getContext('2d', { alpha: false })
+      stream = canvas.captureStream(30)
+      const audioTrack = getAudioTrack(video)
+      if (audioTrack) stream.addTrack(audioTrack)
+    } else {
+      const cap = video.captureStream || video.mozCaptureStream
+      stream = cap ? cap.call(video) : null
+      if (!stream) throw new Error('浏览器不支持 captureStream，无法降级压缩')
+    }
+
+    const options = { mimeType, videoBitsPerSecond: plan.targetBitrate }
+    if (stream.getAudioTracks().length) options.audioBitsPerSecond = AUDIO_BITRATE
+    recorder = new MediaRecorder(stream, options)
+
+    const chunks = []
+    recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data) }
+    const stopped = new Promise((resolve, reject) => {
+      recorder.onstop = resolve
+      recorder.onerror = (e) => reject(e.error || new Error('录制失败'))
+    })
+
+    // 逐帧绘制（缩放时）+ 进度回报
+    const tick = () => {
+      if (ctx && !video.paused && !video.ended) {
+        try { ctx.drawImage(video, 0, 0, plan.targetWidth, plan.targetHeight) } catch (e) { /* 忽略 */ }
+      }
+      if (typeof onProgress === 'function' && video.duration > 0) {
+        onProgress(Math.max(0, Math.min(1, video.currentTime / video.duration)))
+      }
+      rafId = requestAnimationFrame(tick)
+    }
+
+    recorder.start(1000)
+    tick()
+    await video.play()
+
+    // MediaRecorder 为实时录制，需等视频自然播放完毕
+    await new Promise((resolve, reject) => {
+      const timeout = Math.max(60000, (plan.estimate.duration || 0) * 3000 + 30000)
+      const timer = setTimeout(() => reject(new Error('录制超时')), timeout)
+      video.addEventListener('ended', () => { clearTimeout(timer); resolve() }, { once: true })
+      video.addEventListener('error', () => { clearTimeout(timer); reject(new Error('播放失败')) }, { once: true })
+    })
+
+    recorder.stop()
+    await stopped
+
+    const blob = new Blob(chunks, { type: mimeType })
+    if (!blob.size) throw new Error('录制结果为空')
+
+    const estimate = { ...plan.estimate, actualBytes: blob.size }
+    return {
+      blob,
+      type: mimeType,
+      extension: extensionFromMime(mimeType),
+      engine: 'mediarecorder',
+      width: plan.targetWidth,
+      height: plan.targetHeight,
+      bytes: blob.size,
+      estimate
+    }
+  } finally {
+    if (rafId) cancelAnimationFrame(rafId)
+    if (recorder && recorder.state !== 'inactive') {
+      try { recorder.stop() } catch (e) { /* 忽略 */ }
+    }
+    video.pause()
+    URL.revokeObjectURL(url)
+  }
+}
+
+// ============================================================
+// 统一入口
+// ============================================================
+
+/**
+ * 压缩视频：优先 WebCodecs，不可用或失败时自动降级 MediaRecorder。
+ *
+ * @param {File} file 原始视频文件
+ * @param {object} options
+ * @param {number|string} options.crf CRF 值（质量偏好）
+ * @param {(est:object)=>void} [options.onEstimate] 模拟计算完成回调
+ * @param {(progress:number)=>void} [options.onProgress] 进度回调 0-1
+ * @param {(engine:'webcodecs'|'mediarecorder')=>void} [options.onEngine] 实际使用引擎的回调
+ * @returns {Promise<{blob:Blob, type:string, extension:string, engine:string, width:number, height:number, bytes:number, estimate:object}>}
+ */
+export async function compressVideo(file, { crf = 23, onEstimate, onProgress, onEngine } = {}) {
+  const MB = await import('mediabunny')
+  const probe = await probeSource(MB, file)
+  const plan = buildPlan(probe, crf)
+  if (typeof onEstimate === 'function') onEstimate({ ...plan.estimate })
+
+  // WebCodecs 可用性检测
+  let webCodecsOk = false
+  try {
+    webCodecsOk = typeof window !== 'undefined' &&
+      !!window.VideoEncoder && !!window.VideoDecoder &&
+      (await MB.canEncodeVideo('avc'))
+  } catch (e) {
+    webCodecsOk = false
+  }
+
+  if (webCodecsOk) {
+    if (typeof onEngine === 'function') onEngine('webcodecs')
+    try {
+      return await runWebCodecs(MB, plan, probe.srcBlob, onProgress)
+    } catch (e) {
+      console.warn('[videoCompress] WebCodecs 压缩失败，降级到 MediaRecorder：', e)
+      if (typeof onEngine === 'function') onEngine('mediarecorder')
+    }
+  } else {
+    if (typeof onEngine === 'function') onEngine('mediarecorder')
+  }
+
+  return runMediaRecorder(plan, probe.srcBlob, onProgress)
+}
+
+// 兼容旧调用名
+export async function compressVideoWithWebCodecs(file, options = {}) {
+  return compressVideo(file, options)
 }

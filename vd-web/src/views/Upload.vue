@@ -66,7 +66,7 @@
 import Header from '../components/Header.vue'
 import { showToast } from '../composables/useToast'
 import { api, uploadApi } from '../utils/api'
-import { compressVideoWithWebCodecs } from '../utils/videoCompress'
+import { compressVideo } from '../utils/videoCompress'
 
 export default {
   name: 'Upload',
@@ -195,14 +195,15 @@ export default {
       }
     },
     async compressVideo(file) {
-      // WebCodecs 原生编码（经 Mediabunny 编排），比 ffmpeg.wasm 快很多。
+      // 优先 WebCodecs 硬件编码；不可用时自动降级 MediaRecorder 实时录制。
       // 先读源平均码率，按 CRF 模拟出压缩后的码率与大小，再据此压缩。
       const crf = this.crfValue || '23'
+      let engineLabel = ''
       this.compressStatus = `正在分析视频码率（CRF ${crf}）...`
       this.compressProgress = 5
 
       try {
-        const result = await compressVideoWithWebCodecs(file, {
+        const result = await compressVideo(file, {
           crf,
           onEstimate: (est) => {
             const srcMbps = (est.srcBitrate / 1e6).toFixed(1)
@@ -210,28 +211,37 @@ export default {
             const estMB = (est.estimateBytes / 1048576).toFixed(1)
             this.compressStatus = `源 ${srcMbps}Mbps → CRF ${crf} 预计 ${tgtMbps}Mbps / ${estMB}MB，压缩中...`
           },
+          onEngine: (engine) => {
+            engineLabel = engine === 'mediarecorder' ? '（降级模式 MediaRecorder，实时录制较慢）' : ''
+            if (engine === 'mediarecorder') {
+              showToast('当前浏览器不支持 WebCodecs，已自动切换到 MediaRecorder 压缩（需实时录制，请耐心等待）', true)
+            }
+          },
           onProgress: (p) => {
             // 0-1 映射到 10-95
             this.compressProgress = Math.min(95, Math.round(10 + p * 85))
-            this.compressStatus = `视频压缩中: ${Math.round(p * 100)}%`
+            this.compressStatus = `视频压缩中${engineLabel}: ${Math.round(p * 100)}%`
           }
         })
 
-        const compressedFile = new File([result.blob], file.name, { type: 'video/mp4' })
+        // 降级路径可能输出 webm，扩展名与 MIME 以实际编码结果为准
+        const ext = result.extension || 'mp4'
+        const outName = file.name.replace(/\.[^.]+$/, '') + '.' + ext
+        const compressedFile = new File([result.blob], outName, { type: result.type || 'video/mp4' })
 
         this.compressProgress = 100
         const originalMB = (file.size / 1048576).toFixed(1)
         const compressedMB = (compressedFile.size / 1048576).toFixed(1)
         const tgtMbps = (result.estimate.targetBitrate / 1e6).toFixed(1)
         const estMB = (result.estimate.estimateBytes / 1048576).toFixed(1)
-        this.compressStatus = `压缩完成 ${originalMB}MB → ${compressedMB}MB（预估 ${estMB}MB）`
+        this.compressStatus = `压缩完成 ${originalMB}MB → ${compressedMB}MB${engineLabel ? ' ' + engineLabel : ''}（预估 ${estMB}MB）`
         showToast(`视频压缩完成：${originalMB}MB → ${compressedMB}MB（目标 ${tgtMbps}Mbps）`)
 
         return compressedFile
       } catch (err) {
-        console.error('WebCodecs 压缩失败:', err)
+        console.error('视频压缩失败:', err)
         // 压缩失败不回退上传原文件，避免把超大文件传上去
-        throw new Error('视频压缩失败，请重试或更换浏览器（需支持 WebCodecs）')
+        throw new Error('视频压缩失败，请重试或更换浏览器（需支持 WebCodecs 或 MediaRecorder）')
       }
     },
     async submitForm() {
