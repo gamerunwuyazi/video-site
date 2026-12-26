@@ -507,6 +507,9 @@ const commentLimiter = createRateLimiter('rate:comment:user', 20, 60);   // 评�
 const danmakuLimiter = createRateLimiter('rate:danmaku:user', 30, 60);   // 弹幕：每用户 1 分钟 30 次
 const videoListLimiter = createRateLimiter('rate:videolist:ip', 30, 60); // 视频列表：每 IP 1 分钟 30 次
 
+// 封禁拦截（在限流之前，避免被封禁 IP 继续消耗限流计数）
+app.use(banGuardMiddleware);
+
 // 全局限流（基于 IP，15 分钟 100 次）
 app.use(async (req, res, next) => {
   try {
@@ -689,6 +692,34 @@ async function initDatabase() {
       )
     `);
     
+    // 封禁表：一条记录可封 IP、封用户 ID，或两者同时有值（混合封禁）
+    await connection.execute(`
+      CREATE TABLE IF NOT EXISTS vd_banned_entries (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        ip_address VARCHAR(45) DEFAULT NULL COMMENT '被封禁 IP，可为空',
+        user_id INT DEFAULT NULL COMMENT '被封禁用户 ID，可为空；与 ip_address 同时有值即混合封禁',
+        reason VARCHAR(255) DEFAULT NULL COMMENT '封禁原因',
+        banned_by VARCHAR(50) DEFAULT '管理员' COMMENT '操作人',
+        banned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        expires_at TIMESTAMP NULL DEFAULT NULL COMMENT '解封时间；NULL 表示永久',
+        INDEX idx_ban_ip (ip_address),
+        INDEX idx_ban_user (user_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    // IP 操作日志：登录/注册/封禁/解封留痕，便于管理员按 IP 追查并封禁
+    await connection.execute(`
+      CREATE TABLE IF NOT EXISTS vd_ip_logs (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        user_id INT DEFAULT NULL,
+        ip_address VARCHAR(45) NOT NULL,
+        action VARCHAR(50) NOT NULL COMMENT 'login / register / ban / unban 等',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_ip_log_ip (ip_address),
+        INDEX idx_ip_log_action (action)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
     console.log('数据库表初始化成功');
     connection.release();
     return true;
@@ -696,6 +727,239 @@ async function initDatabase() {
     console.error('数据库初始化失败:', error);
     return false;
   }
+}
+
+// ============================================================
+// 封禁系统（参考 simple-chat-room：Redis 热数据 + MySQL 持久化）
+//   vd:banned_ips   hash: IP   -> JSON {reason, expires_at, banned_by}
+//   vd:banned_users hash: 用户ID -> JSON {reason, expires_at, banned_by}
+// 支持仅 IP / 仅用户 ID / 两者同时（混合）封禁；过期自动清理；封禁即踢 WS 并注销会话。
+// ============================================================
+const BAN_IPS_KEY = 'vd:banned_ips';
+const BAN_USERS_KEY = 'vd:banned_users';
+
+/** 从代理头 / Express / socket 解析客户端 IP，统一 IPv4 表示 */
+function getClientIP(req) {
+  if (!req) return '';
+  const headers = req.headers || {};
+  const forwarded = headers['x-forwarded-for'] || headers['x-real-ip'];
+  let ip = '';
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    ip = forwarded.split(',')[0].trim();
+  } else {
+    ip = req.ip || (req.socket && req.socket.remoteAddress) || '';
+  }
+  if (ip === '::1') ip = '127.0.0.1';
+  else if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  return String(ip).slice(0, 45);
+}
+
+/** 解析 Redis 封禁条目，判断过期与剩余时间 */
+function parseBanEntry(str) {
+  if (!str) return { isBanned: false, reason: null, remainingSeconds: null, expired: false, expireDate: null };
+  let entry;
+  try { entry = JSON.parse(str); } catch (e) {
+    return { isBanned: false, reason: null, remainingSeconds: null, expired: false, expireDate: null };
+  }
+  if (entry.expires_at) {
+    const expireDate = new Date(entry.expires_at);
+    if (isNaN(expireDate.getTime())) {
+      return { isBanned: true, reason: entry.reason || '永久封禁', remainingSeconds: null, expired: false, expireDate: null };
+    }
+    const diff = expireDate.getTime() - Date.now();
+    if (diff <= 0) {
+      return { isBanned: false, reason: null, remainingSeconds: null, expired: true, expireDate };
+    }
+    return { isBanned: true, reason: entry.reason || '违反使用规则', remainingSeconds: Math.ceil(diff / 1000), expired: false, expireDate };
+  }
+  return { isBanned: true, reason: entry.reason || '永久封禁', remainingSeconds: null, expired: false, expireDate: null };
+}
+
+function banInfoPayload(ban, scope) {
+  return {
+    scope,
+    reason: ban.reason || '违反使用规则',
+    ban_until: ban.expireDate ? ban.expireDate.toISOString() : null,
+    remaining_seconds: ban.remainingSeconds || null
+  };
+}
+
+async function checkIpBan(ip) {
+  if (!ip) return { isBanned: false, reason: null, remainingSeconds: null, expired: false, expireDate: null };
+  try {
+    const raw = await redis.hGet(BAN_IPS_KEY, ip);
+    const result = parseBanEntry(raw);
+    if (raw && result.expired) {
+      await redis.hDel(BAN_IPS_KEY, ip);
+      await pool.execute(
+        'DELETE FROM vd_banned_entries WHERE ip_address = ? AND expires_at IS NOT NULL AND expires_at <= NOW()',
+        [ip]
+      );
+      return { isBanned: false, reason: null, remainingSeconds: null, expired: false, expireDate: null };
+    }
+    return result;
+  } catch (e) {
+    console.error('检查 IP 封禁失败:', e.message);
+    return { isBanned: false, reason: null, remainingSeconds: null, expired: false, expireDate: null };
+  }
+}
+
+async function checkUserBan(userId) {
+  if (!userId) return { isBanned: false, reason: null, remainingSeconds: null, expired: false, expireDate: null };
+  const key = String(userId);
+  try {
+    const raw = await redis.hGet(BAN_USERS_KEY, key);
+    const result = parseBanEntry(raw);
+    if (raw && result.expired) {
+      await redis.hDel(BAN_USERS_KEY, key);
+      await pool.execute(
+        'DELETE FROM vd_banned_entries WHERE user_id = ? AND expires_at IS NOT NULL AND expires_at <= NOW()',
+        [userId]
+      );
+      return { isBanned: false, reason: null, remainingSeconds: null, expired: false, expireDate: null };
+    }
+    return result;
+  } catch (e) {
+    console.error('检查用户封禁失败:', e.message);
+    return { isBanned: false, reason: null, remainingSeconds: null, expired: false, expireDate: null };
+  }
+}
+
+/** 注销某用户全部 Redis 会话（session key 是随机 token，SCAN 后按 userId 匹配删除） */
+async function revokeUserSessions(userId) {
+  if (!userId) return 0;
+  let cursor = '0';
+  let removed = 0;
+  try {
+    do {
+      const [next, keys] = await redis.scan(cursor, 'MATCH', 'vd:session:*', 'COUNT', 200);
+      cursor = next;
+      if (!keys.length) continue;
+      const values = await redis.mGet(keys);
+      const doomed = [];
+      keys.forEach((k, i) => {
+        if (!values[i]) return;
+        try {
+          const s = JSON.parse(values[i]);
+          if (String(s.userId) === String(userId)) doomed.push(k);
+        } catch (e) { /* 忽略损坏会话 */ }
+      });
+      if (doomed.length) {
+        await redis.del(...doomed);
+        removed += doomed.length;
+      }
+    } while (cursor !== '0');
+  } catch (e) {
+    console.error('注销用户会话失败:', e.message);
+  }
+  return removed;
+}
+
+/** 踢掉命中 IP 或用户 ID 的 WebSocket 连接 */
+function kickBannedSockets({ ipAddress, userId, ban }) {
+  const payload = JSON.stringify({ type: 'BANNED', data: banInfoPayload(ban, ipAddress ? 'ip' : 'user') });
+  let count = 0;
+  clients.forEach(ws => {
+    const hitIp = ipAddress && ws.clientIP === ipAddress;
+    const hitUser = userId && ws.userId && String(ws.userId) === String(userId);
+    if (hitIp || hitUser) {
+      try { ws.send(payload); } catch (e) { /* 忽略 */ }
+      try { ws.close(4003, 'Banned'); } catch (e) { /* 忽略 */ }
+      clients.delete(ws);
+      count++;
+    }
+  });
+  return count;
+}
+
+async function writeIpLog(userId, ipAddress, action) {
+  try {
+    await pool.execute(
+      'INSERT INTO vd_ip_logs (user_id, ip_address, action) VALUES (?, ?, ?)',
+      [userId || null, ipAddress || '', action]
+    );
+  } catch (e) {
+    console.error('写入 IP 日志失败:', e.message);
+  }
+}
+
+/** 启动时从 MySQL 同步未过期封禁到 Redis */
+async function syncBannedToRedis() {
+  try {
+    const [rows] = await pool.execute(
+      'SELECT ip_address, user_id, reason, expires_at, banned_by FROM vd_banned_entries WHERE expires_at IS NULL OR expires_at > NOW()'
+    );
+    await redis.del(BAN_IPS_KEY, BAN_USERS_KEY);
+    const pipeline = redis.multi();
+    for (const r of rows) {
+      const data = JSON.stringify({
+        reason: r.reason || null,
+        expires_at: r.expires_at ? r.expires_at.toISOString() : null,
+        banned_by: r.banned_by || null
+      });
+      if (r.ip_address) pipeline.hSet(BAN_IPS_KEY, r.ip_address, data);
+      if (r.user_id) pipeline.hSet(BAN_USERS_KEY, String(r.user_id), data);
+    }
+    await pipeline.exec();
+    console.log(`已同步 ${rows.length} 条封禁记录到 Redis`);
+  } catch (e) {
+    console.error('同步封禁记录到 Redis 失败:', e.message);
+  }
+}
+
+/** 定时清理过期封禁与 30 天前的 IP 日志 */
+let banCleanupRunning = false;
+async function cleanupExpiredBans() {
+  if (banCleanupRunning) return;
+  banCleanupRunning = true;
+  try {
+    const [expired] = await pool.execute(
+      'SELECT ip_address, user_id FROM vd_banned_entries WHERE expires_at IS NOT NULL AND expires_at <= NOW()'
+    );
+    for (const r of expired) {
+      if (r.ip_address) await redis.hDel(BAN_IPS_KEY, r.ip_address);
+      if (r.user_id) await redis.hDel(BAN_USERS_KEY, String(r.user_id));
+    }
+    if (expired.length) {
+      await pool.execute('DELETE FROM vd_banned_entries WHERE expires_at IS NOT NULL AND expires_at <= NOW()');
+      console.log(`已清理 ${expired.length} 条过期封禁`);
+    }
+    await pool.execute('DELETE FROM vd_ip_logs WHERE created_at < DATE_SUB(NOW(), INTERVAL 30 DAY)');
+  } catch (e) {
+    console.error('清理过期封禁失败:', e.message);
+  } finally {
+    banCleanupRunning = false;
+  }
+}
+
+/** 全局封禁拦截：管理接口豁免；先查 IP，已登录请求再查用户 ID */
+async function banGuardMiddleware(req, res, next) {
+  if (req.path.startsWith('/api/admin/')) return next();
+  const ip = getClientIP(req);
+  req.clientIP = ip;
+  try {
+    const ipBan = await checkIpBan(ip);
+    if (ipBan.isBanned) {
+      return res.status(403).json({ code: 403, msg: '您的IP地址已被封禁', banInfo: banInfoPayload(ipBan, 'ip') });
+    }
+    const token = req.headers.authorization?.split(' ')[1];
+    if (token) {
+      const sessionStr = await redis.get(`vd:session:${token}`);
+      if (sessionStr) {
+        try {
+          const session = JSON.parse(sessionStr);
+          req.userId = session.userId;
+          const userBan = await checkUserBan(session.userId);
+          if (userBan.isBanned) {
+            return res.status(403).json({ code: 403, msg: '您的账号已被封禁', banInfo: banInfoPayload(userBan, 'user') });
+          }
+        } catch (e) { /* 损坏会话交给认证中间件处理 */ }
+      }
+    }
+  } catch (e) {
+    console.error('封禁拦截检查异常:', e.message);
+  }
+  next();
 }
 
 // 用户认证中间件（异步，基于 Redis）
@@ -857,6 +1121,8 @@ async function startServer() {
     
     // 初始化数据库表
     await initDatabase();
+    // 从 MySQL 恢复未过期封禁到 Redis（重启不丢失）
+    await syncBannedToRedis();
     
     // 创建HTTP服务器
     const server = http.createServer(app);
@@ -887,9 +1153,29 @@ async function startServer() {
     
     // 监听WebSocket连接
     wss.on('connection', async (ws, req) => {
+      const clientIP = getClientIP(req);
+      ws.clientIP = clientIP;
+      // 封禁检查：IP 或用户被封禁时发送通知并立即断开，不加入 clients 广播集合
+      try {
+        const ipBan = await checkIpBan(clientIP);
+        if (ipBan.isBanned) {
+          try { ws.send(JSON.stringify({ type: 'BANNED', data: banInfoPayload(ipBan, 'ip') })); } catch (e) { /* 忽略 */ }
+          try { ws.close(4003, 'Banned'); } catch (e) { /* 忽略 */ }
+          return;
+        }
+        ws.userId = await resolveWsUser(req);
+        if (ws.userId) {
+          const userBan = await checkUserBan(ws.userId);
+          if (userBan.isBanned) {
+            try { ws.send(JSON.stringify({ type: 'BANNED', data: banInfoPayload(userBan, 'user') })); } catch (e) { /* 忽略 */ }
+            try { ws.close(4003, 'Banned'); } catch (e) { /* 忽略 */ }
+            return;
+          }
+        }
+      } catch (e) {
+        console.error('WebSocket 封禁检查异常:', e.message);
+      }
       clients.add(ws);
-      // 校验 token，绑定用户身份，用于站内消息定向推送；未登录连接仍可接收公开广播
-      ws.userId = await resolveWsUser(req);
       console.log('WebSocket客户端已连接，当前连接数:', clients.size, '用户:', ws.userId || '匿名');
       // 连接建立即推送当前未读数，前端靠这一次初始化角标，不再轮询
       if (ws.userId) pushUnreadCount(ws.userId);
@@ -970,9 +1256,13 @@ async function deleteVideoById(videoId) {
 // 视频已存放到 OSS：本地 uploads 只是上传时的临时目录，不再用本地目录大小衡量容量。
 // 容量限制交给 OSS 配额 / 生命周期规则管理，因此不再定时按本地空间清理视频。
 
-// 设置定时任务（当前无需执行本地存储清理，保留入口方便以后扩展）
+// 设置定时任务（视频存储在 OSS，无需本地存储清理；保留封禁过期清理）
 function setupScheduledTasks() {
   console.log('定时任务已初始化（视频存储在 OSS）');
+  cleanupExpiredBans().catch(e => console.error('启动清理过期封禁失败:', e.message));
+  setInterval(() => {
+    cleanupExpiredBans().catch(e => console.error('定时清理过期封禁失败:', e.message));
+  }, 60 * 60 * 1000); // 每小时清理一次过期封禁与旧 IP 日志
 }
 
 // 启动服务器
@@ -1930,6 +2220,143 @@ app.post('/api/admin/review/:id/reject', requireAdminKey, (req, res) => {
 });
 
 // ============================================================
+// 封禁管理 API（本地面板调用，需管理密钥；支持 IP / ID / 混合）
+// ============================================================
+
+// 封禁：ipAddress、userId 至少提供一个；两者都提供即混合同时封禁
+app.post('/api/admin/ban', requireAdminKey, async (req, res) => {
+  try {
+    const ipAddress = req.body?.ipAddress ? String(req.body.ipAddress).trim().slice(0, 45) : '';
+    const rawUserId = req.body?.userId;
+    const userId = (rawUserId !== undefined && rawUserId !== null && String(rawUserId).trim() !== '')
+      ? Number(rawUserId) : null;
+    const reason = String(req.body?.reason || '违反使用规则').trim().slice(0, 255) || '违反使用规则';
+    const bannedBy = String(req.body?.bannedBy || '管理员').trim().slice(0, 50) || '管理员';
+
+    if (!ipAddress && !userId) {
+      return res.status(400).json({ code: 400, msg: '请提供 IP 或用户 ID 至少一个参数' });
+    }
+    if (userId !== null && (!Number.isInteger(userId) || userId <= 0)) {
+      return res.status(400).json({ code: 400, msg: '用户 ID 必须为正整数' });
+    }
+
+    let expiresDate = null;
+    if (req.body?.expiresAt) {
+      expiresDate = new Date(req.body.expiresAt);
+      if (isNaN(expiresDate.getTime()) || expiresDate.getTime() <= Date.now()) {
+        return res.status(400).json({ code: 400, msg: '解封时间格式错误或已过期' });
+      }
+    }
+
+    // 优先写 Redis（封禁检查全部读 Redis），再落库持久化
+    const banData = JSON.stringify({
+      reason,
+      expires_at: expiresDate ? expiresDate.toISOString() : null,
+      banned_by: bannedBy
+    });
+    if (ipAddress) await redis.hSet(BAN_IPS_KEY, ipAddress, banData);
+    if (userId) await redis.hSet(BAN_USERS_KEY, String(userId), banData);
+
+    // 清理同维度旧记录，避免同一 IP/用户堆积多条封禁
+    if (ipAddress) await pool.execute('DELETE FROM vd_banned_entries WHERE ip_address = ?', [ipAddress]);
+    if (userId) await pool.execute('DELETE FROM vd_banned_entries WHERE user_id = ?', [userId]);
+    await pool.execute(
+      'INSERT INTO vd_banned_entries (ip_address, user_id, reason, banned_by, expires_at) VALUES (?, ?, ?, ?, ?)',
+      [ipAddress || null, userId, reason, bannedBy, expiresDate]
+    );
+
+    // 封禁即注销该用户全部登录凭据，并踢掉在线 WebSocket
+    let revoked = 0;
+    if (userId) revoked = await revokeUserSessions(userId);
+    const kicked = kickBannedSockets({ ipAddress, userId, ban: { reason, expireDate } });
+    await writeIpLog(userId, ipAddress || getClientIP(req), 'ban');
+
+    const target = [ipAddress ? 'IP ' + ipAddress : '', userId ? '用户 ' + userId : ''].filter(Boolean).join(' + ');
+    res.json({
+      code: 200,
+      msg: `${target} 已被封禁${revoked ? `（注销 ${revoked} 个会话）` : ''}${kicked ? `，踢出 ${kicked} 个在线连接` : ''}`,
+      data: { ipAddress: ipAddress || null, userId, reason, expiresAt: expiresDate ? expiresDate.toISOString() : null }
+    });
+  } catch (err) {
+    console.error('封禁操作失败:', err.message);
+    res.status(500).json({ code: 500, msg: '封禁操作失败：' + err.message });
+  }
+});
+
+// 解封：同时提供 IP 与 ID 时只解除同时匹配的混合记录，不误解除单独封禁
+app.post('/api/admin/unban', requireAdminKey, async (req, res) => {
+  try {
+    const ipAddress = req.body?.ipAddress ? String(req.body.ipAddress).trim().slice(0, 45) : '';
+    const rawUserId = req.body?.userId;
+    const userId = (rawUserId !== undefined && rawUserId !== null && String(rawUserId).trim() !== '')
+      ? Number(rawUserId) : null;
+
+    if (!ipAddress && !userId) {
+      return res.status(400).json({ code: 400, msg: '请提供 IP 或用户 ID 至少一个参数' });
+    }
+    if (userId !== null && (!Number.isInteger(userId) || userId <= 0)) {
+      return res.status(400).json({ code: 400, msg: '用户 ID 必须为正整数' });
+    }
+
+    if (ipAddress && userId) {
+      await pool.execute('DELETE FROM vd_banned_entries WHERE ip_address = ? AND user_id = ?', [ipAddress, userId]);
+    } else if (ipAddress) {
+      await pool.execute('DELETE FROM vd_banned_entries WHERE ip_address = ?', [ipAddress]);
+    } else {
+      await pool.execute('DELETE FROM vd_banned_entries WHERE user_id = ?', [userId]);
+    }
+
+    // 以数据库为准重建 Redis 封禁表，保证单独封禁不被误删
+    await syncBannedToRedis();
+    await writeIpLog(userId, ipAddress || getClientIP(req), 'unban');
+
+    const target = [ipAddress ? 'IP ' + ipAddress : '', userId ? '用户 ' + userId : ''].filter(Boolean).join(' + ');
+    res.json({ code: 200, msg: `${target} 已解封` });
+  } catch (err) {
+    console.error('解封操作失败:', err.message);
+    res.status(500).json({ code: 500, msg: '解封操作失败：' + err.message });
+  }
+});
+
+// 封禁列表
+app.get('/api/admin/banned-list', requireAdminKey, async (req, res) => {
+  try {
+    const [rows] = await pool.execute(`
+      SELECT b.*, u.username, u.nickname,
+        CASE WHEN b.expires_at IS NULL THEN '永久'
+             WHEN b.expires_at > NOW() THEN CONCAT('剩余 ', TIMESTAMPDIFF(HOUR, NOW(), b.expires_at), ' 小时')
+             ELSE '已过期'
+        END AS status
+      FROM vd_banned_entries b
+      LEFT JOIN vd_users u ON b.user_id = u.id
+      ORDER BY b.banned_at DESC
+      LIMIT 500
+    `);
+    res.json({ code: 200, data: rows, pagination: { total: rows.length } });
+  } catch (err) {
+    console.error('获取封禁列表失败:', err.message);
+    res.status(500).json({ code: 500, msg: '获取封禁列表失败' });
+  }
+});
+
+// IP 操作日志（登录/注册/封禁/解封）
+app.get('/api/admin/ip-logs', requireAdminKey, async (req, res) => {
+  try {
+    const [rows] = await pool.execute(`
+      SELECT l.*, u.username, u.nickname
+      FROM vd_ip_logs l
+      LEFT JOIN vd_users u ON l.user_id = u.id
+      ORDER BY l.created_at DESC
+      LIMIT 300
+    `);
+    res.json({ code: 200, data: rows, pagination: { total: rows.length } });
+  } catch (err) {
+    console.error('获取 IP 日志失败:', err.message);
+    res.status(500).json({ code: 500, msg: '获取 IP 日志失败' });
+  }
+});
+
+// ============================================================
 // 站内消息 API（登录用户只能读自己的消息）
 // ============================================================
 
@@ -2263,6 +2690,7 @@ app.post('/api/users/register', async (req, res) => {
       [username, hashedPassword, nickname]
     );
     
+    await writeIpLog(result.insertId, req.clientIP || getClientIP(req), 'register');
     res.json({ code: 200, msg: '注册成功' });
   } catch (error) {
     console.error('注册失败:', error);
@@ -2287,6 +2715,12 @@ app.post('/api/users/login', loginIpLimiter, loginAcctLimiter, async (req, res) 
     }
     
     const user = users[0];
+
+    // 账号被封禁时，即使换 IP 也无法登录
+    const userBan = await checkUserBan(user.id);
+    if (userBan.isBanned) {
+      return res.status(403).json({ code: 403, msg: '该账号已被封禁', banInfo: banInfoPayload(userBan, 'user') });
+    }
     
     // 验证密码
     const passwordMatch = await bcrypt.compare(password, user.password);
@@ -2309,6 +2743,8 @@ app.post('/api/users/login', loginIpLimiter, loginAcctLimiter, async (req, res) 
         createdAt: Date.now()
       })
     );
+
+    await writeIpLog(user.id, req.clientIP || getClientIP(req), 'login');
 
     res.json({
       code: 200,

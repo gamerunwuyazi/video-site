@@ -44,6 +44,13 @@
             </div>
             <div style="text-align: center; margin-top: 5px; font-size: 0.9rem; color: #666;" id="compressProgressText">{{ compressStatus }}</div>
           </div>
+          <div v-if="compressFailed" style="margin-bottom: 1rem; padding: 0.9rem 1rem; background: #fff5f5; border: 1px solid #ffccc7; border-radius: 6px; color: #a8071a; font-size: 0.9rem;">
+            <div style="margin-bottom: 0.6rem;">视频压缩失败：{{ compressError }}</div>
+            <div v-if="videoFile && videoFile.size <= rawUploadLimit">
+              当前浏览器不支持视频压缩，可选择<button type="button" class="submit-btn" style="padding: 0.35rem 0.9rem; margin: 0 0.4rem;" @click="submitRawVideo">直接上传原文件（{{ (videoFile.size / 1048576).toFixed(1) }} MB）</button>
+            </div>
+            <div v-else>原文件超过 {{ rawUploadLimit / 1048576 }} MB，无法直接上传，建议换用 Chrome/Edge 浏览器或先压缩视频。</div>
+          </div>
           <div style="margin-bottom: 1rem; display: none;" id="progressContainer" v-show="showProgress">
             <div style="width: 100%; height: 6px; background-color: #eee; border-radius: 3px; overflow: hidden;">
               <div id="progressBar" style="height: 100%; background-color: #00a1d6; transition: width 0.3s ease;" :style="{ width: progress + '%' }"></div>
@@ -90,6 +97,9 @@ export default {
       compressProgress: 0,
       compressStatus: '准备中...',
       crfValue: '23',
+      compressFailed: false,
+      compressError: '',
+      rawUploadLimit: 450 * 1024 * 1024,
       isSubmitting: false,
       currentUploadXHR: null
     }
@@ -240,11 +250,20 @@ export default {
         return compressedFile
       } catch (err) {
         console.error('视频压缩失败:', err)
-        // 压缩失败不回退上传原文件，避免把超大文件传上去
-        throw new Error('视频压缩失败，请重试或更换浏览器（需支持 WebCodecs 或 MediaRecorder）')
+        // 不自动回退上传原文件，避免未经确认上传超大文件；由界面提供手动兜底入口
+        this.compressFailed = true
+        this.compressError = (err && err.message) ? err.message : '未知错误'
+        showToast('视频压缩失败：' + this.compressError, true)
+        throw err
       }
     },
-    async submitForm() {
+    submitForm() {
+      return this.doUpload(false)
+    },
+    submitRawVideo() {
+      return this.doUpload(true)
+    },
+    async doUpload(skipCompress) {
       if (!this.formData.title) {
         showToast('请输入视频标题', true)
         return
@@ -262,12 +281,16 @@ export default {
       
       try {
         this.isSubmitting = true
-        this.showCompressProgress = true
+        this.compressFailed = false
+        this.compressError = ''
+        this.showCompressProgress = !skipCompress
         this.compressProgress = 0
         this.compressStatus = '开始压缩处理...'
 
         const compressedCover = await this.compressCover(this.coverFile)
-        const compressedVideo = await this.compressVideo(this.videoFile)
+        const compressedVideo = skipCompress
+          ? this.videoFile
+          : await this.compressVideo(this.videoFile)
 
         this.showCompressProgress = false
         this.showProgress = true
@@ -329,7 +352,9 @@ export default {
         
       } catch (error) {
         console.error('上传失败:', error)
-        showToast('上传失败，请重试', true)
+        if (!this.compressFailed) {
+          showToast('上传失败，请重试', true)
+        }
         this.isSubmitting = false
         this.showProgress = false
         this.showCompressProgress = false
